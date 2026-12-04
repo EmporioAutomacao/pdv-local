@@ -338,6 +338,38 @@ e nao consegue usar essa auth).
 - **Criar usuario read-only**: cria um role so-leitura com `GRANT SELECT` nas
   views, para usar em Usuario/Senha da conexao.
 
+### 6.0 Atualizacao automatica das views (SyncAgent 1.6.64)
+
+No bloco "Preparar banco Arpa", a opcao **"Deixar o agente atualizar as views sozinho
+nas proximas versoes"** vem marcada. Com ela, o "Preparar views":
+
+1. cria (ou troca a senha de) o usuario `ararasuite_sync_ddl`: dono so do schema
+   `sync_export` e das views/funcoes dele, com `SELECT` nas tabelas do Arpa e sem escrita
+   em nenhuma (ver `docs/arpa-readonly-security-policy.md`, excecao de 2026-12-04);
+2. roda o script de views **ja com esse usuario**, o que prova na hora que a atualizacao
+   automatica vai funcionar;
+3. grava usuario e senha (gerada, 40 caracteres) na conexao, cifrados por DPAPI. O navegador
+   so recebe "ligada/desligada".
+
+Precisa da conexao **salva** e apontando para o mesmo servidor/porta/banco; senao o
+"Preparar views" funciona mas avisa que a atualizacao automatica nao foi ligada. Salvar a
+conexao preserva a credencial; trocar servidor ou banco a descarta. Para desligar, rode
+"Preparar views" com a opcao desmarcada.
+
+Depois disso, quando o agente for atualizado para uma versao com views novas, o coletor
+(`Collectors/ArpaViewsAutoUpdater.cs`) recria as views sozinho no primeiro ciclo, sem pausa.
+Se falhar (Arpa fora do ar, permissao removida), a conexao fica pausada com o aviso
+"Preparar views" de sempre, o motivo vai para o log do ciclo e o agente tenta de novo a cada
+30 minutos.
+
+**Reenvio agendado.** Algumas versoes mudam o conteudo de linhas ja enviadas (ex.:
+2026.12.03.1 passou a mandar a parcela cancelada como `CANCELADO`), e o coletor so le
+adiante da sua posicao. O script marca, por versao, os tipos que precisam de "Sincronizar
+tudo" (`-- ararasuite:sync_export_reenvio=VERSAO:tipo,tipo`). Ao recriar as views, manual ou
+automaticamente, o agente agenda esse reenvio (todo o historico, so esses tipos) e o inicia
+assim que a conexao nao tiver outro "Sincronizar tudo" em andamento. Quem mudar o script e
+precisar de reenvio: acrescente a marca junto com a nova versao.
+
 ### 6.1 Versao das views e pausa automatica (contrato `../sync` 2.19.0)
 
 O bloco fica destacado (borda e fundo ambar, "⚠" no titulo) nos temas claro e

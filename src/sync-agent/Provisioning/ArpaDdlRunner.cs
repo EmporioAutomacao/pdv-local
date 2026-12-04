@@ -115,54 +115,215 @@ public sealed partial class ArpaDdlRunner
     }
 
     /// <summary>
+    /// Usuario dedicado as views <c>sync_export</c>, usado pela atualizacao automatica
+    /// (<see cref="AtualizarViewsAsync"/>): dono do schema <c>sync_export</c> e de tudo que
+    /// esta nele, com SELECT nas tabelas do schema <c>public</c> do Arpa (o dono da view
+    /// precisa ler as tabelas que ela le, e a introspeccao do script so enxerga colunas de
+    /// tabelas legiveis). Sem INSERT/UPDATE/DELETE em nada, sem superuser, sem criar role
+    /// nem banco. Ver docs/arpa-readonly-security-policy.md (excecao de 2026-12-04).
+    /// </summary>
+    public const string ViewsAutoRole = "ararasuite_sync_ddl";
+
+    /// <summary>
+    /// Um "Preparar views" por vez no processo (manual, do dashboard, ou automatico, do
+    /// coletor): o script recria as views e da GRANT; duas execucoes simultaneas disputam
+    /// os mesmos objetos.
+    /// </summary>
+    public static readonly SemaphoreSlim PrepareViewsLock = new(1, 1);
+
+    /// <summary>
     /// Roda o script unico de views (introspectivo) e, se <paramref name="runtimeUser"/>
     /// for um identificador valido, concede leitura das views a ele - uma passada
     /// = views + permissao. Requer credencial DBA transitoria.
+    /// Com <paramref name="habilitarAtualizacaoAutomatica"/>, cria/atualiza o usuario
+    /// <see cref="ViewsAutoRole"/> (senha nova, gerada aqui), passa a ele o schema
+    /// <c>sync_export</c> e roda o script ja como esse usuario - o que prova, na hora, que a
+    /// atualizacao automatica vai funcionar. A senha volta em <see cref="ArpaDdlResult.AutoSenha"/>
+    /// para o chamador gravar na conexao (DPAPI); nunca e logada.
     /// </summary>
     public async Task<ArpaDdlResult> PrepareViewsAsync(
         string host, int port, string database, string dbaUser, string dbaPassword,
         string? runtimeUser,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool habilitarAtualizacaoAutomatica = false)
     {
         try
         {
             await using var dataSource = NpgsqlDataSource.Create(BuildConnectionString(host, port, database, dbaUser, dbaPassword));
             await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
+            var versaoAnterior = await GetInstalledViewsVersionAsync(dataSource, cancellationToken);
 
-            await using (var cmd = new NpgsqlCommand(LoadViewsScript(), conn) { CommandTimeout = 120 })
+            if (!habilitarAtualizacaoAutomatica)
             {
-                await cmd.ExecuteNonQueryAsync(cancellationToken);
+                return await AplicarScriptAsync(conn, runtimeUser, versaoAnterior, null, cancellationToken);
             }
 
-            // GRANT para o usuario runtime da conexao (o script nao o conhece).
-            var grantedTo = string.Empty;
-            if (!string.IsNullOrWhiteSpace(runtimeUser) && RoleNameRegex().IsMatch(runtimeUser))
-            {
-                var grants = $"""
-                    GRANT USAGE ON SCHEMA sync_export TO {runtimeUser};
-                    GRANT SELECT ON ALL TABLES IN SCHEMA sync_export TO {runtimeUser};
-                    ALTER DEFAULT PRIVILEGES IN SCHEMA sync_export GRANT SELECT ON TABLES TO {runtimeUser};
-                    """;
-                await using var grantCmd = new NpgsqlCommand(grants, conn);
-                await grantCmd.ExecuteNonQueryAsync(cancellationToken);
-                grantedTo = $" Leitura concedida a '{runtimeUser}'.";
-            }
-
-            var created = await ListExistingViewsAsync(conn, cancellationToken);
-            var createdList = created.Count > 0 ? string.Join(", ", created) : "(nenhuma)";
-            var missing = AllViewNames.Where(v => !created.Contains(v)).ToList();
-            var missingNote = missing.Count == 0 ? string.Empty
-                : $" Nao criadas: {string.Join(", ", missing)} (schema do Arpa nao tem as tabelas — deixe esses toggles desmarcados).";
-
-            return new ArpaDdlResult(
-                created.Contains("produtos") && created.Contains("clientes"),
-                $"Views sync_export: {createdList}.{grantedTo}{missingNote} Rode \"Testar conexao\".");
+            var senha = GerarSenha();
+            await ConfigurarUsuarioViewsAsync(conn, database, senha, cancellationToken);
+            await using var autoSource = NpgsqlDataSource.Create(BuildConnectionString(host, port, database, ViewsAutoRole, senha));
+            await using var autoConn = await autoSource.OpenConnectionAsync(cancellationToken);
+            return await AplicarScriptAsync(autoConn, runtimeUser, versaoAnterior, senha, cancellationToken);
         }
         catch (Exception ex)
         {
             return new ArpaDdlResult(false, Describe(ex));
         }
     }
+
+    /// <summary>
+    /// Atualizacao automatica: roda o script de views com o usuario
+    /// <see cref="ViewsAutoRole"/> gravado na conexao, sem credencial DBA.
+    /// </summary>
+    public async Task<ArpaDdlResult> AtualizarViewsAsync(
+        string host, int port, string database, string autoUser, string autoPassword,
+        string? runtimeUser,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            await using var dataSource = NpgsqlDataSource.Create(BuildConnectionString(host, port, database, autoUser, autoPassword));
+            await using var conn = await dataSource.OpenConnectionAsync(cancellationToken);
+            var versaoAnterior = await GetInstalledViewsVersionAsync(dataSource, cancellationToken);
+            return await AplicarScriptAsync(conn, runtimeUser, versaoAnterior, null, cancellationToken);
+        }
+        catch (Exception ex)
+        {
+            return new ArpaDdlResult(false, Describe(ex));
+        }
+    }
+
+    private static async Task<ArpaDdlResult> AplicarScriptAsync(
+        NpgsqlConnection conn, string? runtimeUser, string? versaoAnterior, string? autoSenha,
+        CancellationToken cancellationToken)
+    {
+        await using (var cmd = new NpgsqlCommand(LoadViewsScript(), conn) { CommandTimeout = 120 })
+        {
+            await cmd.ExecuteNonQueryAsync(cancellationToken);
+        }
+
+        // GRANT para o usuario runtime da conexao (o script nao o conhece).
+        var grantedTo = string.Empty;
+        if (!string.IsNullOrWhiteSpace(runtimeUser) && RoleNameRegex().IsMatch(runtimeUser))
+        {
+            var grants = $"""
+                GRANT USAGE ON SCHEMA sync_export TO {runtimeUser};
+                GRANT SELECT ON ALL TABLES IN SCHEMA sync_export TO {runtimeUser};
+                ALTER DEFAULT PRIVILEGES IN SCHEMA sync_export GRANT SELECT ON TABLES TO {runtimeUser};
+                """;
+            await using var grantCmd = new NpgsqlCommand(grants, conn);
+            await grantCmd.ExecuteNonQueryAsync(cancellationToken);
+            grantedTo = $" Leitura concedida a '{runtimeUser}'.";
+        }
+
+        var created = await ListExistingViewsAsync(conn, cancellationToken);
+        var createdList = created.Count > 0 ? string.Join(", ", created) : "(nenhuma)";
+        var missing = AllViewNames.Where(v => !created.Contains(v)).ToList();
+        var missingNote = missing.Count == 0 ? string.Empty
+            : $" Nao criadas: {string.Join(", ", missing)} (schema do Arpa nao tem as tabelas — deixe esses toggles desmarcados).";
+        var autoNote = autoSenha is null ? string.Empty
+            : $" Atualizacao automatica ligada (usuario {ViewsAutoRole}): as proximas versoes das views sao aplicadas pelo agente.";
+
+        return new ArpaDdlResult(
+            created.Contains("produtos") && created.Contains("clientes"),
+            $"Views sync_export: {createdList}.{grantedTo}{missingNote}{autoNote} Rode \"Testar conexao\".")
+        {
+            VersaoAnterior = versaoAnterior,
+            AutoUsuario = autoSenha is null ? null : ViewsAutoRole,
+            AutoSenha = autoSenha,
+        };
+    }
+
+    /// <summary>
+    /// Cria (ou atualiza a senha de) <see cref="ViewsAutoRole"/> e passa a ele o schema
+    /// <c>sync_export</c> com as views e funcoes ja existentes - <c>CREATE OR REPLACE</c> so
+    /// funciona para o dono do objeto. Roda como DBA, uma vez.
+    /// </summary>
+    private static async Task ConfigurarUsuarioViewsAsync(
+        NpgsqlConnection dbaConn, string database, string senha, CancellationToken cancellationToken)
+    {
+        var role = ViewsAutoRole;
+        var pwdLiteral = "'" + senha.Replace("'", "''") + "'";
+        var dbIdent = "\"" + database.Replace("\"", "\"\"") + "\"";
+        var sql = $"""
+            DO $ddl$
+            BEGIN
+                IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{role}') THEN
+                    CREATE ROLE {role} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION;
+                END IF;
+            END $ddl$;
+            ALTER ROLE {role} WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION PASSWORD {pwdLiteral};
+            GRANT CONNECT ON DATABASE {dbIdent} TO {role};
+            GRANT USAGE ON SCHEMA public TO {role};
+            GRANT SELECT ON ALL TABLES IN SCHEMA public TO {role};
+            ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO {role};
+            CREATE SCHEMA IF NOT EXISTS sync_export;
+            ALTER SCHEMA sync_export OWNER TO {role};
+            DO $own$
+            DECLARE r record;
+            BEGIN
+                FOR r IN
+                    SELECT c.relname, c.relkind
+                    FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+                    WHERE n.nspname = 'sync_export' AND c.relkind IN ('v', 'm', 'r')
+                LOOP
+                    EXECUTE format('ALTER %s sync_export.%I OWNER TO {role}',
+                        CASE r.relkind WHEN 'v' THEN 'VIEW' WHEN 'm' THEN 'MATERIALIZED VIEW' ELSE 'TABLE' END,
+                        r.relname);
+                END LOOP;
+                FOR r IN
+                    SELECT p.oid::regprocedure AS assinatura
+                    FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+                    WHERE n.nspname = 'sync_export'
+                LOOP
+                    EXECUTE format('ALTER FUNCTION %s OWNER TO {role}', r.assinatura);
+                END LOOP;
+            END $own$;
+            """;
+        await using var cmd = new NpgsqlCommand(sql, dbaConn) { CommandTimeout = 120 };
+        await cmd.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    private static string GerarSenha()
+    {
+        const string alfabeto = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
+        return System.Security.Cryptography.RandomNumberGenerator.GetString(alfabeto, 40);
+    }
+
+    /// <summary>
+    /// Tipos que precisam de "Sincronizar tudo" ao passar de <paramref name="instalada"/> para
+    /// <paramref name="embutida"/>: o script marca cada versao que mudou o conteudo de dados ja
+    /// enviados (<c>-- ararasuite:sync_export_reenvio=VERSAO:tipo,tipo</c>); o coletor so le
+    /// adiante da sua posicao, entao o que mudou para tras so chega por um reenvio completo.
+    /// Instalada desconhecida (views antigas, sem marca de versao) = todas as marcas.
+    /// </summary>
+    public static IReadOnlyList<string> TiposParaReenviar(string? script, string? instalada, string? embutida)
+    {
+        if (string.IsNullOrWhiteSpace(script) || !Version.TryParse(embutida, out var ate))
+        {
+            return [];
+        }
+
+        Version.TryParse(instalada, out var desde);
+        var tipos = new SortedSet<string>(StringComparer.Ordinal);
+        foreach (Match m in ReenvioRegex().Matches(script))
+        {
+            if (!Version.TryParse(m.Groups[1].Value, out var versao) || versao > ate || (desde is not null && versao <= desde))
+            {
+                continue;
+            }
+
+            foreach (var tipo in m.Groups[2].Value.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            {
+                tipos.Add(tipo);
+            }
+        }
+
+        return tipos.ToList();
+    }
+
+    /// <summary>Tipos a reenviar ao sair de <paramref name="instalada"/> para a versao embutida.</summary>
+    public static IReadOnlyList<string> TiposParaReenviar(string? instalada)
+        => TiposParaReenviar(LoadViewsScript(), instalada, EmbeddedViewsVersion);
 
     private static async Task<HashSet<string>> ListExistingViewsAsync(NpgsqlConnection conn, CancellationToken cancellationToken)
     {
@@ -274,8 +435,24 @@ public sealed partial class ArpaDdlRunner
 
     [GeneratedRegex(@"ararasuite:sync_export_versao=([0-9][0-9.]*[0-9])")]
     private static partial Regex ViewsVersionRegex();
+
+    [GeneratedRegex(@"ararasuite:sync_export_reenvio=([0-9][0-9.]*[0-9]):([a-z_]+(?:\s*,\s*[a-z_]+)*)")]
+    private static partial Regex ReenvioRegex();
 }
 
 public sealed record ArpaTestResult(bool Ok, string Message, IReadOnlyDictionary<string, bool> Views);
 
-public sealed record ArpaDdlResult(bool Ok, string Message);
+public sealed record ArpaDdlResult(bool Ok, string Message)
+{
+    /// <summary>Versao das views gravada no Arpa antes deste "Preparar views" (null = sem marca).</summary>
+    public string? VersaoAnterior { get; init; }
+
+    /// <summary>Usuario da atualizacao automatica criado agora (null = nao habilitada).</summary>
+    public string? AutoUsuario { get; init; }
+
+    /// <summary>Senha gerada para <see cref="AutoUsuario"/> - gravar na conexao (DPAPI), nunca logar.</summary>
+    public string? AutoSenha { get; init; }
+
+    // O ToString gerado do record listaria a senha: um log do resultado a vazaria.
+    public override string ToString() => $"ArpaDdlResult {{ Ok = {Ok}, Message = {Message} }}";
+}

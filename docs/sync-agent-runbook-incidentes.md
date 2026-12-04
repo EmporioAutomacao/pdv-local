@@ -1008,6 +1008,13 @@ Publique o ERP antes.
    `--confirmar` inativa as duplicatas sem uso no ERP; as que tem caixa, cobranca ou contato ficam
    para decisao manual. Ver `erp/docs/modulos/financeiro/titulos-arpa-cancelamento-parcela.md`.
 
+Desde o SyncAgent 1.6.64, os passos 2 e 3 sao automaticos nas conexoes com a atualizacao
+automatica das views ligada: o agente recria as views e agenda o "Sincronizar tudo" de venda e
+financeiro sozinho (`docs/sync-agent-configuracoes-arpa.md` §6.0). Para ligar, rode **uma vez**
+"Preparar views" com "Deixar o agente atualizar as views sozinho" marcado. Se a conexao ficar
+pausada mesmo assim, o motivo da falha esta no log do ciclo ("atualizacao automatica das views
+falhou").
+
 Agente com mais de uma conexao Arpa: desde o 1.6.63 o evento financeiro leva `loja_codigo`. Um
 agente antigo nessa situacao tem os eventos financeiros **rejeitados** pelo ERP 1.10.0, com o
 motivo "conexao Arpa nao identificada". Atualize o agente e use o **Sincronizar tudo**.

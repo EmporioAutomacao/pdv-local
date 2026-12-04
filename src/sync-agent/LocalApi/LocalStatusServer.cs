@@ -71,7 +71,6 @@ public sealed class LocalStatusServer : BackgroundService
     private readonly ErpDispatcherSettingsStore _erpDispatcherSettingsStore;
     private readonly ArpaLojaListClient _arpaLojaListClient;
     private readonly ArpaDdlRunner _arpaDdlRunner;
-    private static readonly SemaphoreSlim PrepareViewsLock = new(1, 1);
 
     // Serializa "ver se ha reenvio -> incrementar geracao -> gravar job": dois
     // cliques simultaneos nao incrementam a geracao duas vezes.
@@ -1782,6 +1781,8 @@ public sealed class LocalStatusServer : BackgroundService
                     syncOrdemServico = c.SyncOrdemServico,
                     batchSize = c.BatchSize,
                     enabled = c.Enabled,
+                    // so o estado; usuario/senha das views nunca vao para o navegador
+                    viewsAuto = c.ViewsAutoLigada,
                 }),
             JsonOptions);
         var msgHtml = string.IsNullOrWhiteSpace(msg)
@@ -1990,6 +1991,8 @@ public sealed class LocalStatusServer : BackgroundService
                       <div style="margin-top:10px; display:flex; gap:10px; flex-wrap:wrap">
                         <button type="button" class="secondary" data-act onclick="act('prepare-views', this)">Preparar views sync_export</button>
                       </div>
+                      <label style="display:block; margin-top:6px"><input type="checkbox" id="f_views_auto" name="views_auto" checked> Deixar o agente atualizar as views sozinho nas proximas versoes <span class="muted">(cria o usuario <code>ararasuite_sync_ddl</code>: dono so do schema <code>sync_export</code>, le as tabelas do Arpa e nao grava em nenhuma; a senha e gerada e fica cifrada neste computador. Precisa da conexao salva.)</span></label>
+                      <div id="views_auto_state" class="muted" style="margin-top:4px"></div>
                       <label class="muted" style="display:block; margin-top:6px"><input type="checkbox" id="f_force_views" name="force_views"> Forcar mesmo com o ERP desatualizado (nao recomendado: o ERP antigo grava os codigos do Arpa como cadastro novo)</label>
                       <div class="row2" style="margin-top:12px">
                         <div><label for="f_newrole">Novo usuario read-only</label><input type="text" id="f_newrole" name="new_role" autocomplete="off" placeholder="ararasuite_sync_ro"></div>
@@ -2554,7 +2557,7 @@ public sealed class LocalStatusServer : BackgroundService
                 }
                 function fd(){ return new URLSearchParams(new FormData(document.getElementById('connform'))); }
                 function setStatus(t, ok){ var s=document.getElementById('status'); s.textContent=t; s.style.color = ok ? '#166534' : '#92400e'; }
-                function resetForm(){ showDeps(null); document.getElementById('connform').reset(); document.getElementById('f_id').value=''; document.getElementById('f_pass').placeholder=''; document.getElementById('formtitle').textContent='Adicionar conexao'; setStatus(''); loadLojas(); onVendasToggle(); }
+                function resetForm(){ showDeps(null); document.getElementById('views_auto_state').textContent = ''; document.getElementById('connform').reset(); document.getElementById('f_id').value=''; document.getElementById('f_pass').placeholder=''; document.getElementById('formtitle').textContent='Adicionar conexao'; setStatus(''); loadLojas(); onVendasToggle(); }
                 function editConn(id){
                   var c = CONNS[id]; if(!c) return;
                   document.getElementById('f_id').value = c.id;
@@ -2580,6 +2583,9 @@ public sealed class LocalStatusServer : BackgroundService
                   document.getElementById('f_enabled').checked = !!c.enabled;
                   onVendasToggle();
                   document.getElementById('formtitle').textContent = 'Editar conexao: ' + (c.nome||'');
+                  document.getElementById('views_auto_state').textContent = c.viewsAuto
+                    ? 'Atualizacao automatica das views: LIGADA. Desmarque a opcao acima e rode Preparar views para desligar.'
+                    : 'Atualizacao automatica das views: desligada. Rode Preparar views com a opcao acima marcada para ligar.';
                   showDeps(c.id);
                   window.scrollTo(0, document.getElementById('formtitle').offsetTop - 20);
                 }
@@ -3185,7 +3191,18 @@ public sealed class LocalStatusServer : BackgroundService
                     SyncOrdemServico = B("sync_ordem_servico"),
                     BatchSize = I("batch_size", 5000),
                     Enabled = B("enabled"),
+                    // Fora do formulario: so o "Preparar views" liga/desliga. Sem isto, salvar
+                    // a conexao apagava o usuario das views e desligava a atualizacao automatica.
+                    // Outro servidor/banco = outro Arpa: o usuario gravado nao vale la.
+                    ViewsAutoUsername = MesmoBancoArpa(existing) ? existing!.ViewsAutoUsername : string.Empty,
+                    ViewsAutoPassword = MesmoBancoArpa(existing) ? existing!.ViewsAutoPassword : string.Empty,
                 };
+
+                bool MesmoBancoArpa(ArpaLocalConnection? anterior) =>
+                    anterior is not null
+                    && string.Equals(anterior.Host.Trim(), V("host").Trim(), StringComparison.OrdinalIgnoreCase)
+                    && anterior.Port == I("port", 5432)
+                    && string.Equals(anterior.Database.Trim(), V("database").Trim(), StringComparison.Ordinal);
 
                 var id = _arpaConnectionsStore.Upsert(connection);
                 _manualSyncSignal.TrySignal();
@@ -3279,7 +3296,7 @@ public sealed class LocalStatusServer : BackgroundService
             {
                 // Um Preparar views por vez (clique duplo, outra aba): o script recria
                 // as views e da GRANT - duas execucoes simultaneas disputam os mesmos objetos.
-                if (!await PrepareViewsLock.WaitAsync(0, cancellationToken))
+                if (!await ArpaDdlRunner.PrepareViewsLock.WaitAsync(0, cancellationToken))
                 {
                     await WriteJsonAsync(context.Response, HttpStatusCode.OK, new
                     {
@@ -3326,20 +3343,60 @@ public sealed class LocalStatusServer : BackgroundService
                         return;
                     }
 
+                    // Atualizacao automatica (SyncAgent 1.6.64): so com a conexao ja salva e
+                    // apontando para este mesmo banco - e nela que o usuario das views fica gravado.
+                    var salva = string.IsNullOrWhiteSpace(V("id")) ? null : _arpaConnectionsStore.Get(V("id"));
+                    var mesmoBanco = salva is not null
+                        && string.Equals(salva.Host.Trim(), V("host").Trim(), StringComparison.OrdinalIgnoreCase)
+                        && salva.Port == I("port", 5432)
+                        && string.Equals(salva.Database.Trim(), V("database").Trim(), StringComparison.Ordinal);
+                    var querAuto = B("views_auto");
+
                     var result = await _arpaDdlRunner.PrepareViewsAsync(
-                        V("host"), I("port", 5432), V("database"), V("dba_user"), V("dba_password"), runtimeUser, cancellationToken);
+                        V("host"), I("port", 5432), V("database"), V("dba_user"), V("dba_password"), runtimeUser, cancellationToken,
+                        habilitarAtualizacaoAutomatica: querAuto && mesmoBanco);
+                    var mensagem = result.Message;
                     if (result.Ok)
                     {
+                        if (salva is not null && mesmoBanco && (result.AutoSenha is not null || (!querAuto && salva.ViewsAutoLigada)))
+                        {
+                            _arpaConnectionsStore.Upsert(salva with
+                            {
+                                ViewsAutoUsername = result.AutoUsuario ?? string.Empty,
+                                ViewsAutoPassword = result.AutoSenha ?? string.Empty,
+                            });
+                            if (result.AutoSenha is null)
+                            {
+                                mensagem += " Atualizacao automatica das views desligada nesta conexao (o usuario continua no Arpa; remova-o pelo DBA se quiser).";
+                            }
+                        }
+                        else if (querAuto && !mesmoBanco)
+                        {
+                            mensagem += " Atualizacao automatica NAO ligada: salve a conexao (com este servidor e banco) e rode Preparar views de novo.";
+                        }
+
+                        // O que mudou para tras nas views so chega com um reenvio completo:
+                        // agenda o "Sincronizar tudo" dos tipos que a versao nova pede.
+                        if (salva is not null)
+                        {
+                            var tipos = ArpaDdlRunner.TiposParaReenviar(result.VersaoAnterior);
+                            if (tipos.Count > 0)
+                            {
+                                await ArpaViewsAutoUpdater.AgendarReenvioAsync(_localStore, salva.Id, tipos, cancellationToken);
+                                mensagem += $" Sincronizar tudo agendado para: {string.Join(", ", tipos)} (comeca no proximo ciclo).";
+                            }
+                        }
+
                         // Reavalia as dependencias ja: o ciclo que comeca agora tira a pausa "Preparar views".
                         _manualSyncSignal.TrySignal();
                     }
 
-                    await WriteJsonAsync(context.Response, HttpStatusCode.OK, new { ok = result.Ok, message = result.Message }, cancellationToken);
+                    await WriteJsonAsync(context.Response, HttpStatusCode.OK, new { ok = result.Ok, message = mensagem }, cancellationToken);
                     return;
                 }
                 finally
                 {
-                    PrepareViewsLock.Release();
+                    ArpaDdlRunner.PrepareViewsLock.Release();
                 }
             }
 

@@ -27,7 +27,16 @@
 -- payload_json text, trace_id text.
 -- =====================================================================
 
-CREATE SCHEMA IF NOT EXISTS sync_export;
+-- Nao usar CREATE SCHEMA IF NOT EXISTS: ele exige CREATE no banco inteiro mesmo com o
+-- schema ja existente, e o usuario das views (ararasuite_sync_ddl, atualizacao automatica)
+-- so e dono de sync_export - nao pode criar outros schemas.
+DO $schema$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = 'sync_export') THEN
+        CREATE SCHEMA sync_export;
+    END IF;
+END
+$schema$;
 
 -- Helpers de introspecao (ficam no schema; o usuario runtime nao recebe
 -- GRANT neles, so nas views).
@@ -1923,6 +1932,13 @@ $ordens_servico$;
 -- o ERP ja e compativel). Subir este numero sempre que uma mudanca no script exigir
 -- preparar as views de novo. Precisa ser a ultima instrucao do arquivo.
 -- ---------------------------------------------------------------------------
+-- Reenvio necessario por versao (lido pelo SyncAgent: ArpaDdlRunner.TiposParaReenviar).
+-- Quando uma versao muda o conteudo de linhas ja enviadas, o coletor (que so le adiante)
+-- nao as reenvia: marque aqui os tipos que precisam de "Sincronizar tudo" ao passar por
+-- ela. O agente agenda esse reenvio sozinho depois de recriar as views.
+-- ararasuite:sync_export_reenvio=2026.11.28.1:venda,compra,financeiro
+-- ararasuite:sync_export_reenvio=2026.12.03.1:venda,financeiro
+--
 -- 2026.12.03.1: vendas canceladas deixam de ser excluidas (vao com data_cancelamento);
 -- financeiro marca CANCELADO por parcelas_canceladas/apagar_canceladas e traz
 -- parcela_numero, duplicata e boleto de parcelas_duplicata (contrato Sync 2.25.0).

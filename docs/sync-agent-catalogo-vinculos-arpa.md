@@ -56,7 +56,11 @@ Depois que o ERP for atualizado, tudo é liberado sozinho no próximo heartbeat.
 O script grava a própria versão no banco do Arpa. A última instrução de
 `infra/arpa/sync-export-views.sql` é
 `COMMENT ON SCHEMA sync_export IS 'ararasuite:sync_export_versao=AAAA.MM.DD.N'`. Suba esse número
-sempre que uma mudança no script exigir preparar as views de novo.
+sempre que uma mudança no script exigir preparar as views de novo. Se a mudança alterar o conteúdo
+de linhas já enviadas, acrescente também `-- ararasuite:sync_export_reenvio=AAAA.MM.DD.N:tipo,tipo`:
+o agente agenda o "Sincronizar tudo" desses tipos ao recriar as views (SyncAgent 1.6.64, ver
+`docs/sync-agent-configuracoes-arpa.md` §6.0). Com a atualização automática ligada na conexão, o
+agente recria as views sozinho, sem "Preparar views".
 
 A cada ciclo, antes de coletar uma conexão, o coletor (`ArpaCollector.EvaluateDependenciesAsync` +
 `Provisioning/ArpaDependencyRule.cs`) compara:

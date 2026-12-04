@@ -47,7 +47,8 @@ os dados necessarios para sincronizacao com o ERP.
 
 Aplicar/criar views no Arpa e uma atividade de administracao do banco, fora do
 runtime do SyncAgent. O usuario runtime do SyncAgent nao deve conseguir criar,
-alterar ou remover views.
+alterar ou remover views. A unica excecao e o usuario das views
+(`ararasuite_sync_ddl`), descrita em "Excecao aprovada em 2026-12-04".
 
 ## Checklist obrigatorio
 
@@ -90,6 +91,40 @@ Scripts de preparacao como `prepare-arpa-anapolis-pilot.ps1` podem executar DDL
 administrativo para criar views/usuario read-only, mas isso e atividade de DBA.
 Esses scripts nao fazem `INSERT`, `UPDATE` ou `DELETE` em dados de negocio do
 Arpa e nao devem ser executados pelo usuario runtime do SyncAgent.
+
+## Excecao aprovada em 2026-12-04: usuario das views (atualizacao automatica)
+
+Decisao do responsavel pelo produto: o SyncAgent pode recriar as views `sync_export`
+sozinho quando sai uma versao nova (SyncAgent 1.6.64), para nao depender de um
+"Preparar views" manual com credencial DBA a cada atualizacao.
+
+Para isso existe um **segundo** usuario, separado do usuario runtime:
+
+| | `ararasuite_sync_ro` (runtime) | `ararasuite_sync_ddl` (views) |
+|---|---|---|
+| Uso | coleta (le as views) | so recriar as views `sync_export` |
+| Dados do Arpa | nenhum acesso direto | `SELECT` nas tabelas do schema `public` |
+| Escrita em dados (`INSERT`/`UPDATE`/`DELETE`/`TRUNCATE`) | nao | **nao** |
+| `CREATE`/`ALTER`/`DROP` | nao | so dentro de `sync_export` (dono do schema) |
+| superuser / `CREATEROLE` / `CREATEDB` | nao | nao |
+
+Regras:
+
+- O usuario `ararasuite_sync_ddl` e criado pelo proprio "Preparar views", com a credencial DBA
+  informada na hora (que continua nunca sendo gravada), e so quando o operador marca "Deixar o
+  agente atualizar as views sozinho". A senha e gerada pelo agente (40 caracteres aleatorios),
+  fica cifrada por DPAPI LocalMachine no arquivo de conexoes do agente e nunca vai para o
+  navegador, para o ERP, para o CP nem para o log.
+- O `SELECT` nas tabelas de `public` e necessario: o dono da view precisa ler as tabelas que
+  ela le, e a introspeccao do script so enxerga colunas de tabelas legiveis. E leitura - o
+  fluxo continua `Arpa -> SyncAgent -> ERP`, sem escrita no Arpa.
+- O usuario runtime continua so com `SELECT` nas views. A coleta nunca usa `ararasuite_sync_ddl`.
+- Desligar: rodar "Preparar views" com a opcao desmarcada (o agente apaga a credencial). Para
+  remover o usuario do Arpa, o DBA roda `REASSIGN OWNED BY ararasuite_sync_ddl TO postgres;
+  DROP OWNED BY ararasuite_sync_ddl; DROP ROLE ararasuite_sync_ddl;`.
+- Teste que garante as permissoes: `tests/sync-agent-tests/ArpaViewsAutoUpdateTests.cs`
+  (insert/update/delete/truncate/drop/alter nas tabelas do Arpa negados para esse usuario,
+  em PostgreSQL 9.6 e 17).
 
 ## Desvio registrado em 2026-09-11
 

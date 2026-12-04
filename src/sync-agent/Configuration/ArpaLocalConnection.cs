@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 namespace SyncAgent.Configuration;
 
 /// <summary>
@@ -117,4 +119,20 @@ public sealed record ArpaLocalConnection
     public int BatchSize { get; init; } = 5000;
 
     public bool Enabled { get; init; } = true;
+
+    /// <summary>
+    /// Usuario dedicado as views (<see cref="Provisioning.ArpaDdlRunner.ViewsAutoRole"/>), criado
+    /// pelo "Preparar views" com a opcao "atualizar as views sozinho". Com ele o agente
+    /// recria as views <c>sync_export</c> quando a versao embutida for mais nova, sem pedir
+    /// a credencial DBA de novo. Dono so do schema <c>sync_export</c>, com SELECT nas
+    /// tabelas do Arpa e sem escrita em dado nenhum. Vazio = atualizacao automatica
+    /// desligada. Nunca vai para o navegador (so o booleano "ligada").
+    /// </summary>
+    public string ViewsAutoUsername { get; init; } = string.Empty;
+
+    /// <summary>Senha gerada para <see cref="ViewsAutoUsername"/> (fica neste arquivo DPAPI).</summary>
+    public string ViewsAutoPassword { get; init; } = string.Empty;
+
+    [JsonIgnore]
+    public bool ViewsAutoLigada => !string.IsNullOrWhiteSpace(ViewsAutoUsername);
 }

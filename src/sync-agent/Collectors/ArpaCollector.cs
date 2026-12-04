@@ -23,6 +23,7 @@ public sealed class ArpaCollector
     private readonly ArpaLojaListClient _lojaListClient;
     private readonly ArpaConnectionBlocks _connectionBlocks;
     private readonly SyncAgent.Heartbeat.ErpCompatibility _erpCompatibility;
+    private readonly ArpaViewsAutoUpdater _viewsAutoUpdater;
 
     // A lista de tabelas de preco muda raramente; 5 min evita uma chamada ao ERP
     // por ciclo e ainda libera a conexao logo depois de o operador escolher.
@@ -37,9 +38,11 @@ public sealed class ArpaCollector
         ArpaSyncRunLog runLog,
         ArpaLojaListClient lojaListClient,
         ArpaConnectionBlocks connectionBlocks,
-        SyncAgent.Heartbeat.ErpCompatibility erpCompatibility)
+        SyncAgent.Heartbeat.ErpCompatibility erpCompatibility,
+        ArpaViewsAutoUpdater viewsAutoUpdater)
     {
         _erpCompatibility = erpCompatibility;
+        _viewsAutoUpdater = viewsAutoUpdater;
         _logger = logger;
         _effectiveConfigProvider = effectiveConfigProvider;
         _effectiveCollectorConfigProvider = effectiveCollectorConfigProvider;
@@ -139,6 +142,32 @@ public sealed class ArpaCollector
             installed = null;
         }
 
+        // Views desatualizadas com o ERP ja compativel: recria sozinho quando a conexao tem o
+        // usuario das views (ArpaViewsAutoUpdater). Sem ele, ou se falhar, fica a pausa
+        // "Preparar views" de sempre.
+        if (embedded is not null && erpCompatible && ArpaDependencyRule.ViewsDesatualizadas(installed, embedded))
+        {
+            var auto = await _viewsAutoUpdater.TentarAsync(connection.Id, embedded, DateTimeOffset.UtcNow, cancellationToken);
+            if (auto.Ok)
+            {
+                _runLog.Add("info", $"Conexao \"{connection.Nome}\": views sync_export atualizadas automaticamente para {embedded}"
+                    + (auto.TiposReenvio.Count == 0 ? "." : $"; Sincronizar tudo agendado ({string.Join(", ", auto.TiposReenvio.Select(EntityLabel))})."));
+                try
+                {
+                    await using var dataSource = NpgsqlDataSource.Create(connection.ConnectionString);
+                    installed = await ArpaDdlRunner.GetInstalledViewsVersionAsync(dataSource, cancellationToken);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    _logger.LogDebug(ex, "Arpa collector: releitura da versao das views de '{Nome}' falhou.", connection.Nome);
+                }
+            }
+            else if (auto.Tentou)
+            {
+                _runLog.Add("warn", $"Conexao \"{connection.Nome}\": atualizacao automatica das views falhou ({auto.Mensagem}). Nova tentativa em ate 30 min; ou use \"Preparar views\".");
+            }
+        }
+
         return ArpaDependencyRule.Evaluate(connection.Nome, installed, embedded, erpCompatible, outdatedCheck, coletados);
     }
 
@@ -217,6 +246,28 @@ public sealed class ArpaCollector
                 _runLog.Add("warn", $"Conexao \"{connection.Nome}\": PAUSADA - {blockReason}");
                 _logger.LogWarning("Arpa collector: conexao '{Nome}' pausada. {Reason}", connection.Nome, blockReason);
                 continue;
+            }
+
+            // "Sincronizar tudo" agendado por uma atualizacao das views (automatica ou pelo
+            // "Preparar views"): comeca quando nao ha outro reenvio rodando nesta conexao.
+            if (resyncJob is null)
+            {
+                try
+                {
+                    resyncJob = await ArpaViewsAutoUpdater.IniciarReenvioPendenteAsync(_localStore, connection.Id, DateTimeOffset.UtcNow, cancellationToken);
+                    if (resyncJob is not null)
+                    {
+                        _runLog.Add("info", $"Conexao \"{connection.Nome}\": Sincronizar tudo iniciado pela atualizacao das views ({string.Join(", ", resyncJob.EntityTypes.Select(EntityLabel))}).");
+                    }
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(ex, "Arpa collector: falha ao iniciar o reenvio agendado da conexao '{Nome}'.", connection.Nome);
+                }
             }
 
             _runLog.Add("info", $"Conexao \"{connection.Nome}\": lendo do Arpa...");
