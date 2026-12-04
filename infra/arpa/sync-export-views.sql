@@ -129,6 +129,41 @@ RETURNS timestamptz LANGUAGE sql STABLE AS $fn$
     SELECT CASE WHEN p_ts <= now() THEN p_ts END
 $fn$;
 
+-- LEFT JOIN de no maximo UMA linha de p_table por chave (DISTINCT ON), ligada por
+-- texto (o tipo da chave varia entre bases Arpa). Subconsulta + igualdade deixa o
+-- Postgres fazer hash join; um LATERAL ... LIMIT 1 com CAST faria uma varredura
+-- completa da tabela por linha (21 mil parcelas x 14 mil duplicatas em Brasilia).
+-- p_order: coluna para escolher a linha mais recente quando a chave repete.
+CREATE OR REPLACE FUNCTION sync_export._join_uma_por_chave(p_alias text, p_table text, p_key text, p_outer text, p_order text DEFAULT NULL)
+RETURNS text LANGUAGE sql STABLE AS $fn$
+    SELECT format(
+        ' LEFT JOIN (SELECT DISTINCT ON (CAST(x.%1$I AS TEXT)) CAST(x.%1$I AS TEXT) AS _sync_chave, x.* FROM public.%2$I x ORDER BY CAST(x.%1$I AS TEXT)%3$s) %4$I ON %4$I._sync_chave = CAST(%5$s AS TEXT)',
+        p_key, p_table,
+        CASE WHEN p_order IS NOT NULL THEN format(', x.%I DESC NULLS LAST', p_order) ELSE '' END,
+        p_alias, p_outer)
+$fn$;
+
+-- Expressao da primeira coluna existente entre p_candidates, ou NULL tipado quando
+-- nenhuma existe (a chave vai no payload mesmo assim). Texto vazio vira NULL;
+-- p_tipo 'boolean' aceita coluna texto ('t', 'true', '1', 's', 'sim').
+CREATE OR REPLACE FUNCTION sync_export._primeira_col_or_null(p_alias text, p_table text, p_candidates text[], p_tipo text)
+RETURNS text LANGUAGE plpgsql STABLE AS $fn$
+DECLARE c text;
+BEGIN
+    c := sync_export._pick(p_table, p_candidates);
+    IF c IS NULL THEN
+        RETURN format('NULL::%s', p_tipo);
+    END IF;
+    IF p_tipo = 'boolean' THEN
+        IF sync_export._coltype(p_table, c) = 'boolean' THEN
+            RETURN format('%s.%I', p_alias, c);
+        END IF;
+        RETURN format('(lower(btrim(%s.%I::text)) IN (''t'', ''true'', ''1'', ''s'', ''sim''))', p_alias, c);
+    END IF;
+    RETURN format('NULLIF(btrim(%s.%I::text), '''')', p_alias, c);
+END;
+$fn$;
+
 DO $sync_export$
 DECLARE
     v_tz        text := 'America/Sao_Paulo';
@@ -393,6 +428,7 @@ DECLARE
 
     v_time text; v_ts text; v_ts_abertura text; v_fdate text; v_ftime text; v_fh text;
     v_t text; v_ord text; v_date text; v_cust text; v_status text; v_cancel text;
+    v_cancel_h text; v_cancel_ts text;
     v_disc text; v_especie text; v_vend text; v_cond text;
     -- cadastro de vendedores do Arpa: nome/documento do vendedor da venda (o ERP
     -- registra o vendedor na Conexao Arpa e vincula ao usuario do ERP).
@@ -423,6 +459,11 @@ DECLARE
     q_join text; q_pago_expr text; q_datapg_expr text; q_status_synth text;
     -- quando a linha foi gravada no Arpa (titulo e baixa), ver grav_expr abaixo.
     r_grav text; r_grav_h text; q_grav text; q_grav_h text; p_lanc2 text; p_lanc_h2 text; grav_expr text;
+    -- cancelamento (parcelas_canceladas / apagar_canceladas), duplicata/boleto
+    -- (parcelas_duplicata) e numero da parcela - views 2026.12.03.1.
+    pc_t text; pc_parc text; pc_data text; pc_hora text; pc_compl text; pc_join text; pc_ts text;
+    dp_t text; dp_parc text; dp_data text; dp_hora text; dp_join text; dp_ts text;
+    r_parc_num text; st_expr text;
     -- vinculo apagar -> compra: quando nao ha coluna de ordem/pedido direta em
     -- "apagar", o Anapolis liga via apagar_nota_compra.nota -> cabecalho_nota_compra
     -- (mesma cadeia de financeiro/a_pagar.py::_consultar_titulos_pagar_arpa).
@@ -572,14 +613,27 @@ BEGIN
                 pairs := pairs || format(', ''cliente_documento'', %s, ''cliente_nome'', %s', cli_doc_expr, cli_nome_expr);
                 pairs := pairs || format(', ''itens'', %s', itens_expr);
 
+                -- Venda cancelada (views 2026.12.03.1, contrato 2.25.0): antes era
+                -- excluida da view e nunca virava cancelada no ERP. Vai com
+                -- data_cancelamento (data + hora) e o cancelamento entra no
+                -- occurred_at, para o coletor ler o cancelamento feito depois da venda.
+                -- Venda nao cancelada: data_cancelamento null e occurred_at igual ao de antes.
+                v_cancel_ts := NULL;
+                IF v_cancel IS NOT NULL THEN
+                    v_cancel_h  := sync_export._pick(v_t, ARRAY['hora_cancelamento','hora_cancelada','hora_cancelado']);
+                    v_cancel_ts := sync_export._venda_ts_expr('v', v_t, v_cancel, v_cancel_h, 'Etc/GMT+3');
+                    pairs := pairs || format(', ''data_cancelamento'', %s', v_cancel_ts);
+                END IF;
+
                 sql := 'CREATE OR REPLACE VIEW sync_export.vendas AS SELECT '
                     || format('v.%I::text', v_ord) || ' AS entity_key, '
-                    || format('COALESCE(%s, %s)', v_ts, fixed) || ' AS occurred_at_utc, '
+                    || CASE WHEN v_cancel_ts IS NOT NULL
+                        THEN format('COALESCE(GREATEST(%s, sync_export._nao_futuro(%s)), %s)', v_ts, v_cancel_ts, fixed)
+                        ELSE format('COALESCE(%s, %s)', v_ts, fixed) END || ' AS occurred_at_utc, '
                     || 'jsonb_build_object(' || pairs || ')::text AS payload_json, '
                     || format('(''arpa-venda-'' || v.%I)::text', v_ord) || ' AS trace_id '
                     || format('FROM public.%I v', v_t) || cli_join
-                    || format(' WHERE v.%I IS NOT NULL', v_ord)
-                    || CASE WHEN v_cancel IS NOT NULL THEN format(' AND v.%I IS NULL', v_cancel) ELSE '' END;
+                    || format(' WHERE v.%I IS NOT NULL', v_ord);
                 EXECUTE sql;
                 RAISE NOTICE 'sync_export.vendas criada (fallback dinamico, tabela %, data %, hora %, fechamento %).',
                     v_t, v_date, COALESCE(v_time, 'sem coluna de hora'),
@@ -724,8 +778,50 @@ BEGIN
                     END IF;
                 END IF;
 
+                -- Cancelamento da parcela (views 2026.12.03.1, contrato 2.25.0). No Arpa a
+                -- parcela cancelada (ex.: venda cancelada) continua em "parcelas" e ganha
+                -- uma linha em "parcelas_canceladas"; sem isto chegava ao ERP como ABERTO
+                -- (1.542 em Brasilia). Uma linha por parcela: nunca multiplica a linha.
+                pc_join := ''; pc_parc := NULL; pc_ts := NULL; pc_compl := NULL;
+                pc_t := sync_export._first_table(ARRAY['parcelas_canceladas','contas_receber_canceladas','titulos_receber_cancelados']);
+                IF pc_t IS NOT NULL THEN
+                    pc_parc := sync_export._pick(pc_t, ARRAY['parcela','codigo_parcela','id_parcela']);
+                    IF pc_parc IS NOT NULL THEN
+                        pc_data  := sync_export._pick(pc_t, ARRAY['data','data_cancelamento']);
+                        pc_hora  := sync_export._pick(pc_t, ARRAY['hora','hora_cancelamento']);
+                        pc_compl := sync_export._pick(pc_t, ARRAY['complemento','observacao','motivo_descricao']);
+                        pc_join := sync_export._join_uma_por_chave('pc', pc_t, pc_parc, format('r.%I', r_code), pc_data);
+                        IF pc_data IS NOT NULL THEN
+                            pc_ts := sync_export._venda_ts_expr('pc', pc_t, pc_data, pc_hora, 'Etc/GMT+3');
+                        END IF;
+                    END IF;
+                END IF;
+
+                -- Duplicata/boleto da parcela (parcelas_duplicata, a mesma tabela do
+                -- importador do Sync Direto). Com a tabela presente as chaves vao sempre
+                -- (null sem boleto), para o ERP limpar o boleto apagado no Arpa; sem a
+                -- tabela nao vao, e o ERP mantem o que ja tem.
+                dp_join := ''; dp_ts := NULL;
+                dp_t := sync_export._first_table(ARRAY['parcelas_duplicata','parcela_duplicata']);
+                IF dp_t IS NOT NULL THEN
+                    dp_parc := sync_export._pick(dp_t, ARRAY['parcela','codigo_parcela','id_parcela']);
+                    IF dp_parc IS NOT NULL THEN
+                        dp_data := sync_export._pick(dp_t, ARRAY['data','data_geracao','data_emissao']);
+                        dp_hora := sync_export._pick(dp_t, ARRAY['hora','hora_geracao']);
+                        dp_join := sync_export._join_uma_por_chave('pdup', dp_t, dp_parc, format('r.%I', r_code), dp_data);
+                        IF dp_data IS NOT NULL THEN
+                            dp_ts := sync_export._venda_ts_expr('pdup', dp_t, dp_data, dp_hora, 'Etc/GMT+3');
+                        END IF;
+                    END IF;
+                END IF;
+
                 pairs := format('''titulo_externo_id'', r.%I::text, ''natureza'', ''receber''', r_code);
                 IF r_ordem  IS NOT NULL THEN pairs := pairs || format(', ''codigo_venda_arpa'', r.%I::text', r_ordem); END IF;
+                -- numero da parcela (1, 2, 3...), distinto do codigo do titulo e da duplicata
+                r_parc_num := sync_export._pick(r_t, ARRAY['parcela','numero_parcela','nr_parcela','num_parcela']);
+                IF r_parc_num IS NOT NULL AND r_parc_num IS DISTINCT FROM r_code THEN
+                    pairs := pairs || format(', ''parcela_numero'', r.%I::text', r_parc_num);
+                END IF;
                 pairs := pairs || format(', ''cliente_documento'', %s, ''cliente_nome'', %s', cli_doc_expr, cli_nome_expr);
                 IF r_forma  IS NOT NULL THEN pairs := pairs || format(', ''especie_pagamento'', r.%I::text', r_forma); END IF;
                 pairs := pairs || format(', ''valor_base'', r.%I', r_valor);
@@ -734,12 +830,27 @@ BEGIN
                 pairs := pairs || format(', ''vencimento'', r.%I', r_venc);
                 pairs := pairs || format(', ''data_recebimento'', COALESCE(%s, %s)',
                     CASE WHEN r_datapg IS NOT NULL THEN format('r.%I', r_datapg) ELSE 'NULL' END, q_datapg_expr);
+                st_expr := NULL;
                 IF r_status IS NOT NULL THEN
-                    pairs := pairs || format(', ''status'', r.%I::text', r_status);
+                    st_expr := format('r.%I::text', r_status);
                 ELSIF q_status_synth IS NOT NULL THEN
-                    pairs := pairs || format(', ''status'', %s', q_status_synth);
+                    st_expr := q_status_synth;
                 END IF;
+                IF pc_join <> '' THEN
+                    st_expr := format('CASE WHEN pc.%I IS NOT NULL THEN ''CANCELADO'' ELSE %s END', pc_parc, COALESCE(st_expr, 'NULL'));
+                    IF pc_compl IS NOT NULL THEN
+                        pairs := pairs || format(', ''motivo_cancelamento'', pc.%I::text', pc_compl);
+                    END IF;
+                END IF;
+                IF st_expr IS NOT NULL THEN pairs := pairs || format(', ''status'', %s', st_expr); END IF;
                 IF r_doc    IS NOT NULL THEN pairs := pairs || format(', ''documento'', r.%I::text', r_doc); END IF;
+                IF dp_join <> '' THEN
+                    pairs := pairs || format(', ''numero_duplicata'', %s', sync_export._primeira_col_or_null('pdup', dp_t, ARRAY['duplicata','numero_duplicata','duplicata_numero'], 'text'));
+                    pairs := pairs || format(', ''linha_digitavel'', %s', sync_export._primeira_col_or_null('pdup', dp_t, ARRAY['linha_digitavel','linhadigitavel'], 'text'));
+                    pairs := pairs || format(', ''codigo_barras'', %s', sync_export._primeira_col_or_null('pdup', dp_t, ARRAY['codigo_barras','codigobarras','cod_barras'], 'text'));
+                    pairs := pairs || format(', ''enviado_banco'', %s', sync_export._primeira_col_or_null('pdup', dp_t, ARRAY['enviado_banco','enviado'], 'boolean'));
+                    pairs := pairs || format(', ''codigo_boleto_externo'', %s', sync_export._primeira_col_or_null('pdup', dp_t, ARRAY['boleto_externo','codigo_boleto_externo'], 'text'));
+                END IF;
                 t_esp      := sync_export._first_table(ARRAY['especies']);
                 t_esp_parc := sync_export._first_table(ARRAY['especie_parcela']);
                 t_lct      := sync_export._first_table(ARRAY['lctbancarios']);
@@ -812,6 +923,10 @@ BEGIN
                         grav_expr := format('GREATEST(%s, %s)', grav_expr, sync_export._venda_ts_expr('pq', q_t, q_grav, q_grav_h, 'Etc/GMT+3'));
                     END IF;
                 END IF;
+                -- cancelamento e boleto gravados depois da parcela tambem precisam
+                -- chegar: entram no momento de gravacao (sem eles o coletor nunca le).
+                IF pc_ts IS NOT NULL THEN grav_expr := format('GREATEST(%s, %s)', grav_expr, pc_ts); END IF;
+                IF dp_ts IS NOT NULL THEN grav_expr := format('GREATEST(%s, %s)', grav_expr, dp_ts); END IF;
                 occ_expr := format('COALESCE(GREATEST(sync_export._nao_futuro(%s), sync_export._nao_futuro(%s), sync_export._nao_futuro(%s)), %s)',
                     venda_dt_expr, pg_dt_expr, grav_expr, fixed);
 
@@ -820,7 +935,7 @@ BEGIN
                     || occ_expr || ' AS occurred_at_utc, '
                     || 'jsonb_build_object(' || pairs || ')::text AS payload_json, '
                     || format('(''arpa-financeiro-'' || r.%I)::text', r_code) || ' AS trace_id '
-                    || format('FROM public.%I r', r_t) || cos_join || cli_join || q_join
+                    || format('FROM public.%I r', r_t) || cos_join || cli_join || q_join || pc_join || dp_join
                     || format(' WHERE r.%I IS NOT NULL', r_code);
                 receber_ok := true;
             END IF;
@@ -934,11 +1049,34 @@ BEGIN
                         pairs := pairs || format(', ''conta_bancaria_nome'', (SELECT ct.nome::text FROM public.%I ct WHERE ct.conta::text = %s)', t_cta, conta_expr);
                     END IF;
                 END IF;
-                IF p_status2  IS NOT NULL THEN
-                    pairs := pairs || format(', ''status'', p.%I::text', p_status2);
-                ELSIF q_status_synth IS NOT NULL THEN
-                    pairs := pairs || format(', ''status'', %s', q_status_synth);
+                -- cancelamento do titulo a pagar (apagar_canceladas), como no receber
+                pc_join := ''; pc_parc := NULL; pc_ts := NULL; pc_compl := NULL;
+                pc_t := sync_export._first_table(ARRAY['apagar_canceladas','contas_pagar_canceladas','parcelas_pagar_canceladas','titulos_pagar_cancelados']);
+                IF pc_t IS NOT NULL THEN
+                    pc_parc := sync_export._pick(pc_t, ARRAY['parcela','apagar','codigo_parcela','id_parcela']);
+                    IF pc_parc IS NOT NULL THEN
+                        pc_data  := sync_export._pick(pc_t, ARRAY['data','data_cancelamento']);
+                        pc_hora  := sync_export._pick(pc_t, ARRAY['hora','hora_cancelamento']);
+                        pc_compl := sync_export._pick(pc_t, ARRAY['complemento','observacao','motivo_descricao']);
+                        pc_join := sync_export._join_uma_por_chave('pc', pc_t, pc_parc, format('p.%I', p_code2), pc_data);
+                        IF pc_data IS NOT NULL THEN
+                            pc_ts := sync_export._venda_ts_expr('pc', pc_t, pc_data, pc_hora, 'Etc/GMT+3');
+                        END IF;
+                    END IF;
                 END IF;
+                st_expr := NULL;
+                IF p_status2  IS NOT NULL THEN
+                    st_expr := format('p.%I::text', p_status2);
+                ELSIF q_status_synth IS NOT NULL THEN
+                    st_expr := q_status_synth;
+                END IF;
+                IF pc_join <> '' THEN
+                    st_expr := format('CASE WHEN pc.%I IS NOT NULL THEN ''CANCELADO'' ELSE %s END', pc_parc, COALESCE(st_expr, 'NULL'));
+                    IF pc_compl IS NOT NULL THEN
+                        pairs := pairs || format(', ''motivo_cancelamento'', pc.%I::text', pc_compl);
+                    END IF;
+                END IF;
+                IF st_expr IS NOT NULL THEN pairs := pairs || format(', ''status'', %s', st_expr); END IF;
 
                 pg_dt_expr := format('COALESCE(%s, %s)',
                     CASE WHEN p_datapg2 IS NOT NULL THEN sync_export._occurred_expr('p', p_t2, p_datapg2, 'Etc/GMT+3') ELSE 'NULL' END,
@@ -960,6 +1098,7 @@ BEGIN
                         grav_expr := format('GREATEST(%s, %s)', grav_expr, sync_export._venda_ts_expr('pq', q_t, q_grav, q_grav_h, 'Etc/GMT+3'));
                     END IF;
                 END IF;
+                IF pc_ts IS NOT NULL THEN grav_expr := format('GREATEST(%s, %s)', grav_expr, pc_ts); END IF;
                 occ_expr := format('COALESCE(GREATEST(sync_export._nao_futuro(%s), sync_export._nao_futuro(%s), sync_export._nao_futuro(%s)), %s)',
                     CASE WHEN p_emissao2 IS NOT NULL THEN sync_export._occurred_expr('p', p_t2, p_emissao2, 'Etc/GMT+3') ELSE 'NULL' END,
                     pg_dt_expr, grav_expr, fixed);
@@ -969,7 +1108,7 @@ BEGIN
                     || occ_expr || ' AS occurred_at_utc, '
                     || 'jsonb_build_object(' || pairs || ')::text AS payload_json, '
                     || format('(''arpa-financeiro-pag-'' || p.%I)::text', p_code2) || ' AS trace_id '
-                    || format('FROM public.%I p', p_t2) || cli_join || q_join
+                    || format('FROM public.%I p', p_t2) || cli_join || q_join || pc_join
                     || format(' WHERE p.%I IS NOT NULL', p_code2);
                 pagar_ok := true;
             END IF;
@@ -1784,4 +1923,7 @@ $ordens_servico$;
 -- o ERP ja e compativel). Subir este numero sempre que uma mudanca no script exigir
 -- preparar as views de novo. Precisa ser a ultima instrucao do arquivo.
 -- ---------------------------------------------------------------------------
-COMMENT ON SCHEMA sync_export IS 'ararasuite:sync_export_versao=2026.11.28.1';
+-- 2026.12.03.1: vendas canceladas deixam de ser excluidas (vao com data_cancelamento);
+-- financeiro marca CANCELADO por parcelas_canceladas/apagar_canceladas e traz
+-- parcela_numero, duplicata e boleto de parcelas_duplicata (contrato Sync 2.25.0).
+COMMENT ON SCHEMA sync_export IS 'ararasuite:sync_export_versao=2026.12.03.1';

@@ -27,7 +27,7 @@ public sealed class ArpaVendasViewPostgresTests
     public void Script_embutido_esta_na_versao_que_junta_data_e_hora_da_venda()
     {
         var script = ViewsScript();
-        Assert.Equal("2026.11.28.1", ArpaDdlRunner.ParseViewsVersion(script));
+        Assert.Equal("2026.12.03.1", ArpaDdlRunner.ParseViewsVersion(script));
         Assert.Contains("sync_export._venda_ts_expr('v', v_t, v_date, v_time", script);
     }
 
@@ -138,11 +138,11 @@ public sealed class ArpaVendasViewPostgresTests
             "(1, '2026-11-24', NULL, '2026-11-25', '09:00', NULL, NULL, '14:32:10'), " + // fechada no dia seguinte
             "(2, '2026-11-25', NULL, NULL, '14:32:10', NULL, NULL, NULL), " +            // aberta: abertura
             "(3, '2026-11-25', NULL, '2026-11-25', '14:32:10', NULL, NULL, NULL), " +    // fechamento sem hora: abertura
-            "(4, '2026-11-25', NULL, '2026-11-25', '08:00', '2026-11-25', NULL, '09:00'), " + // cancelada: fora
+            "(4, '2026-11-25', NULL, '2026-11-25', '08:00', '2026-11-25', NULL, '09:00'), " + // cancelada: entra (views 2026.12.03.1)
             "(5, '2026-11-25', NULL, '2026-11-25', NULL, NULL, NULL, NULL), " +              // sem hora nenhuma
             "(6, '2026-11-25', NULL, '2026-11-25', '09:00', NULL, NULL, '14:32:10.589777');", notices); // microssegundos
 
-        Assert.Equal(5, vendas.Count);
+        Assert.Equal(6, vendas.Count);
         Assert.Equal(Esperado, vendas["1"].Data);
         Assert.Equal(Esperado.UtcDateTime, vendas["1"].Occurred);
         // abertura vai separada (Venda.data_abertura no ERP), sempre dataordem + hora_abertura
@@ -154,7 +154,10 @@ public sealed class ArpaVendasViewPostgresTests
         Assert.Equal(Esperado, vendas["2"].Data);
         Assert.Equal(Esperado.UtcDateTime, vendas["2"].Occurred);
         Assert.Equal(Esperado, vendas["3"].Data);
-        Assert.False(vendas.ContainsKey("4"));
+        // cancelada (antes excluida da view): vai para o ERP cancelar a venda; cancelamento
+        // sem hora (00:00) e anterior ao fechamento, entao o occurred_at fica no fechamento
+        Assert.True(vendas.ContainsKey("4"));
+        Assert.Equal(new DateTimeOffset(2026, 11, 25, 9, 0, 0, TimeSpan.FromHours(-3)).UtcDateTime, vendas["4"].Occurred);
         Assert.Equal(MeiaNoite, vendas["5"].Data);
         Assert.Equal(Esperado.AddTicks(5897770), vendas["6"].Data);
         Assert.Equal(Esperado.AddTicks(5897770).UtcDateTime, vendas["6"].Occurred);

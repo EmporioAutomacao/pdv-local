@@ -215,13 +215,7 @@ public sealed class ArpaResyncProcessor
             var payload = JsonNode.Parse(payloadJson)?.AsObject()
                 ?? throw new InvalidOperationException($"sync_export.{ViewName(item.EntityType)} retornou payload_json invalido.");
 
-            if ((item.EntityType == "estoque" || item.EntityType == "venda" || item.EntityType == "compra"
-                    || item.EntityType == "ordem_servico")
-                && !string.IsNullOrWhiteSpace(connection.LojaCodigo)
-                && payload["loja_codigo"] is null)
-            {
-                payload["loja_codigo"] = connection.LojaCodigo;
-            }
+            ArpaLojaCodigo.Injetar(item.EntityType, connection.LojaCodigo, payload);
 
             var normalizedPayload = _normalizers.Normalize(item.EntityType, entityKey, payload);
 

@@ -976,6 +976,42 @@ converte pelo offset.
    antigas, usar **Sincronizar tudo** com o periodo desejado. O ERP atualiza a venda existente
    (mesma chave codigo + loja).
 
+## Incidente: titulo cancelado no Arpa aparece "A receber" (e duplicado) no ERP
+
+Sintomas:
+- titulo de venda cancelada no Arpa aparece "A receber" no ERP;
+- ao lado aparece outro, do mesmo pedido e mesmo valor, como "Cancelada", com a conexao
+  (ex.: "Brasilia");
+- o "Reprocessar este titulo" responde "Nao foi possivel localizar um SyncAgent ativo";
+- na venda, a coluna "Parcela" mostra a duplicata do boleto em vez de 1, 2, 3.
+
+Causa: views `sync_export` anteriores a `2026.12.03.1` ignoravam `parcelas_canceladas` e
+`apagar_canceladas` (mandavam `ABERTO`), excluiam a venda cancelada e nao mandavam numero da
+parcela, duplicata nem boleto. No ERP anterior ao 1.10.0, o titulo do agente era chaveado pela
+instancia, e nao pela conexao, e duplicava o titulo do Sync Direto quando a conexao estava
+inativa. Caso real: Brasilia, venda 9343, conferido somente leitura em 2026-12-03. Havia 1.542
+parcelas e 118 titulos a pagar cancelados em Brasilia, e 58 e 4 em Anapolis.
+
+Corrigido no SyncAgent 1.6.63 (views `2026.12.03.1`, contrato 2.25.0) **com o ERP 1.10.0**.
+Publique o ERP antes.
+
+1. Atualizar o ERP para 1.10.0 e depois o agente para 1.6.63.
+2. Rodar **Preparar views** em cada conexao e conferir no banco Arpa (somente leitura):
+   ```sql
+   SELECT obj_description('sync_export'::regnamespace);  -- ararasuite:sync_export_versao=2026.12.03.1
+   SELECT count(*) FROM sync_export.financeiro WHERE payload_json::jsonb->>'status' = 'CANCELADO';
+   ```
+3. Rodar **Sincronizar tudo** na conexao, com escopo **todos os dados** e os tipos **venda** e
+   **financeiro**. O cancelamento antigo esta atras da posicao do coletor e so chega por esse
+   reenvio.
+4. No ERP, rodar `python manage.py financeiro_saneamento_titulos_arpa`, que so relata. Depois,
+   `--confirmar` inativa as duplicatas sem uso no ERP; as que tem caixa, cobranca ou contato ficam
+   para decisao manual. Ver `erp/docs/modulos/financeiro/titulos-arpa-cancelamento-parcela.md`.
+
+Agente com mais de uma conexao Arpa: desde o 1.6.63 o evento financeiro leva `loja_codigo`. Um
+agente antigo nessa situacao tem os eventos financeiros **rejeitados** pelo ERP 1.10.0, com o
+motivo "conexao Arpa nao identificada". Atualize o agente e use o **Sincronizar tudo**.
+
 ## Evidencias obrigatorias
 
 Coletar antes de qualquer correcao destrutiva:

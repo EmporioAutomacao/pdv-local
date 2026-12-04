@@ -574,18 +574,9 @@ public sealed class ArpaCollector
         var payload = JsonNode.Parse(row.PayloadJson)?.AsObject()
             ?? throw new InvalidOperationException($"Collector '{entity.Name}' returned invalid payload_json.");
 
-        // Estoque, venda, compra e ordem de servico sao por Loja: injeta o
-        // loja_codigo da conexao (nome da Loja no ERP) quando a view sync_export
-        // nao o traz (o ERP chaveia a OS por numero + Estoque, como a venda).
-        // O catalogo tambem leva o loja_codigo: o ERP usa para achar a Conexao
-        // Arpa certa quando o agente tem mais de uma conexao.
-        if ((entity.EntityType == "estoque" || entity.EntityType == "venda" || entity.EntityType == "compra"
-                || entity.EntityType == "ordem_servico" || entity.EntityType == "catalogo")
-            && !string.IsNullOrWhiteSpace(connection.LojaCodigo)
-            && payload["loja_codigo"] is null)
-        {
-            payload["loja_codigo"] = connection.LojaCodigo;
-        }
+        // loja_codigo da conexao nos eventos por Loja e nos que precisam achar a
+        // Conexao Arpa certa (catalogo, financeiro) - ver ArpaLojaCodigo.
+        ArpaLojaCodigo.Injetar(entity.EntityType, connection.LojaCodigo, payload);
 
         // Empresa dona da Loja acima (obtida do ERP quando a Loja foi escolhida
         // no dropdown, nao digitada a mao) - sem isso o ERP so resolve a Empresa
