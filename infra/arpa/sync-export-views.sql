@@ -173,6 +173,18 @@ BEGIN
 END;
 $fn$;
 
+-- Igualdade entre duas colunas de codigo. O tipo varia entre bases Arpa, por isso a
+-- comparacao por texto; mas ela impede o uso de indice, e numa subconsulta por linha
+-- isso e uma varredura completa por venda/parcela (Brasilia: vendas em 76 s, e o
+-- financeiro estourava os 30 s do agente). Com inteiro dos dois lados, compara direto.
+CREATE OR REPLACE FUNCTION sync_export._igual(p_alias_a text, p_table_a text, p_col_a text, p_alias_b text, p_table_b text, p_col_b text)
+RETURNS text LANGUAGE sql STABLE AS $fn$
+    SELECT CASE WHEN sync_export._coltype(p_table_a, p_col_a) IN ('smallint', 'integer', 'bigint')
+                 AND sync_export._coltype(p_table_b, p_col_b) IN ('smallint', 'integer', 'bigint')
+        THEN format('%I.%I = %I.%I', p_alias_a, p_col_a, p_alias_b, p_col_b)
+        ELSE format('CAST(%I.%I AS TEXT) = CAST(%I.%I AS TEXT)', p_alias_a, p_col_a, p_alias_b, p_col_b) END
+$fn$;
+
 DO $sync_export$
 DECLARE
     v_tz        text := 'America/Sao_Paulo';
@@ -438,6 +450,10 @@ DECLARE
     v_time text; v_ts text; v_ts_abertura text; v_fdate text; v_ftime text; v_fh text;
     v_t text; v_ord text; v_date text; v_cust text; v_status text; v_cancel text;
     v_cancel_h text; v_cancel_ts text;
+    -- nota fiscal da venda (views 2026.12.28.3, contrato 2.27.0)
+    v_nota text; nt_t text; nt_ord text; nt_nota text; nt_serie text; nt_emis text; nt_hora text;
+    nt_canc text; nt_tipo text;
+    nt_join text; nt_ts text; nota_expr text; occ_extra text;
     v_disc text; v_especie text; v_vend text; v_cond text;
     -- cadastro de vendedores do Arpa: nome/documento do vendedor da venda (o ERP
     -- registra o vendedor na Conexao Arpa e vincula ao usuario do ERP).
@@ -447,7 +463,7 @@ DECLARE
     -- especie da baixa em especie_parcela / apagar_especie, conta da baixa em
     -- lctbancarios (receber: parcela; pagar: origem=4 + item_origem) ou caixa (receber).
     t_venc text; t_esp text; t_esp_parc text; t_esp_pag text; t_lct text; t_cxa text; t_cta text;
-    esp_expr text; conta_expr text; conta_nome_expr text;
+    esp_expr text; conta_expr text; conta_nome_expr text; conta_join text := '';
     it_t text; it_ord text; it_prod text; it_qty text; it_unit text; it_disc text;
     cl_t text; cl_code text; cl_name text; cl_doc text;
     fo_t text; fo_code text; fo_name text;
@@ -585,12 +601,14 @@ BEGIN
                         it_unit := sync_export._pick(it_t, ARRAY['valor_unitario','preco_unitario','unitario','preco','valor_unit']);
                         it_disc := sync_export._pick(it_t, ARRAY['desconto','valor_desconto','vlr_desconto']);
                         itens_expr := format(
-                            'COALESCE((SELECT jsonb_agg(jsonb_build_object(''codigo_produto_arpa'', %s, ''quantidade'', %s, ''valor_unitario'', %s, ''desconto'', %s)) FROM public.%I i WHERE CAST(i.%I AS TEXT) = CAST(v.%I AS TEXT)), ''[]''::jsonb)',
+                            'COALESCE((SELECT jsonb_agg(jsonb_build_object(''codigo_produto_arpa'', %s, ''quantidade'', %s, ''valor_unitario'', %s, ''desconto'', %s)%s) FROM public.%I i WHERE %s), ''[]''::jsonb)',
                             CASE WHEN it_prod IS NOT NULL THEN format('i.%I', it_prod) ELSE 'NULL' END,
                             CASE WHEN it_qty  IS NOT NULL THEN format('i.%I', it_qty)  ELSE 'NULL' END,
                             CASE WHEN it_unit IS NOT NULL THEN format('i.%I', it_unit) ELSE 'NULL' END,
                             CASE WHEN it_disc IS NOT NULL THEN format('i.%I', it_disc) ELSE 'NULL' END,
-                            it_t, it_ord, v_ord);
+                            -- ordem fixa: sem ela o payload (e o event_id) muda conforme o plano da consulta
+                            COALESCE(format(' ORDER BY i.%I', sync_export._pick(it_t, ARRAY['codigo','id','item'])), ''),
+                            it_t, sync_export._igual('i', it_t, it_ord, 'v', v_t, v_ord));
                     END IF;
                 END IF;
 
@@ -634,19 +652,87 @@ BEGIN
                     pairs := pairs || format(', ''data_cancelamento'', %s', v_cancel_ts);
                 END IF;
 
+                -- Nota fiscal da venda (views 2026.12.28.3, contrato 2.27.0): o ERP usa o
+                -- numero para reconhecer a venda do Mercado Livre faturada no Arpa e nao
+                -- contar as duas. Mesmas tabelas/colunas do importador do Sync Direto, que
+                -- trazia a nota em Anapolis e Brasilia: coluna no cabecalho da venda, senao
+                -- a tabela de notas, uma por venda. Em Anapolis a mesma venda chega a ter 25 linhas
+                -- (nota cancelada e emitida de novo): cancelada nao vale, nota de venda (tipo V)
+                -- vem antes de devolucao/remessa, e entre elas a de emissao mais recente.
+                -- Sem nenhuma das duas as chaves nao vao, e o ERP mantem o que ja tem.
+                -- A emissao entra no occurred_at: nota emitida dias depois do fechamento
+                -- precisa ser lida de novo pelo coletor.
+                nt_join := ''; nt_ts := NULL; nota_expr := NULL; nt_serie := NULL;
+                v_nota := sync_export._pick(v_t, ARRAY['numero_nota','nota','nf','numero_nf']);
+                IF v_nota IS NOT NULL THEN
+                    nota_expr := format('NULLIF(NULLIF(btrim(v.%I::text), ''''), ''0'')', v_nota);
+                END IF;
+                nt_t := sync_export._first_table(ARRAY['notas','nota','notas_fiscais','nota_fiscal','nfe','nfes']);
+                IF nt_t IS NOT NULL THEN
+                    nt_ord  := sync_export._pick(nt_t, ARRAY['ordem','cabecalho_ordem_servico','pedido','venda','codigo','id']);
+                    nt_nota := sync_export._pick(nt_t, ARRAY['nota','numero_nota','nf','numero_nf']);
+                    IF nt_ord IS NOT NULL AND nt_nota IS NOT NULL THEN
+                        nt_serie := sync_export._pick(nt_t, ARRAY['serie','serie_nota','serie_nf']);
+                        nt_emis  := sync_export._pick(nt_t, ARRAY['dataemissao','data_emissao','emissao','data_nota',
+                            'data_nf','data_saida','controle_data','data']);
+                        IF nt_emis IS NOT NULL AND sync_export._coltype(nt_t, nt_emis) <> 'date'
+                           AND sync_export._coltype(nt_t, nt_emis) NOT LIKE 'timestamp%' THEN
+                            nt_emis := NULL;  -- data em texto: nao arrisca derrubar a view
+                        END IF;
+                        nt_hora := sync_export._pick(nt_t, ARRAY['hora_emissao','horaemissao','hora_nota','controle_hora','hora','hora_saida']);
+                        nt_canc := sync_export._pick(nt_t, ARRAY['cancelada','cancelado','nota_cancelada']);
+                        nt_tipo := sync_export._pick(nt_t, ARRAY['tipo']);
+                        nt_join := format(
+                            ' LEFT JOIN (SELECT DISTINCT ON (CAST(x.%1$I AS TEXT)) CAST(x.%1$I AS TEXT) AS _sync_chave, x.* FROM public.%2$I x'
+                            || ' WHERE NULLIF(NULLIF(btrim(x.%3$I::text), ''''), ''0'') IS NOT NULL%6$s'
+                            || ' ORDER BY CAST(x.%1$I AS TEXT)%4$s, x.%3$I::text DESC) nt ON nt._sync_chave = CAST(v.%5$I AS TEXT)',
+                            nt_ord, nt_t, nt_nota,
+                            CASE WHEN nt_tipo IS NOT NULL THEN format(', (upper(btrim(x.%I::text)) = ''V'') DESC NULLS LAST', nt_tipo) ELSE '' END
+                            || CASE WHEN nt_emis IS NOT NULL THEN format(', x.%I DESC NULLS LAST', nt_emis) ELSE '' END
+                            || CASE WHEN nt_hora IS NOT NULL THEN format(', x.%I DESC NULLS LAST', nt_hora) ELSE '' END,
+                            v_ord,
+                            CASE WHEN nt_canc IS NOT NULL
+                                THEN format(' AND upper(btrim(COALESCE(x.%I::text, ''''))) NOT IN (''S'', ''SIM'', ''T'', ''TRUE'', ''1'')', nt_canc)
+                                ELSE '' END);
+                        nota_expr := CASE WHEN nota_expr IS NULL THEN format('btrim(nt.%I::text)', nt_nota)
+                                          ELSE format('COALESCE(%s, btrim(nt.%I::text))', nota_expr, nt_nota) END;
+                        IF nt_emis IS NOT NULL THEN
+                            nt_ts := sync_export._venda_ts_expr('nt', nt_t, nt_emis, nt_hora, 'Etc/GMT+3');
+                        END IF;
+                    END IF;
+                END IF;
+                IF nota_expr IS NOT NULL THEN
+                    pairs := pairs || format(', ''numero_nota'', %s', nota_expr);
+                    IF nt_serie IS NOT NULL THEN
+                        -- a serie e a emissao sao da linha de notas: so valem se o numero for o dela
+                        pairs := pairs || format(', ''serie_nota'', CASE WHEN %s = btrim(nt.%I::text) THEN NULLIF(btrim(nt.%I::text), '''') END',
+                            nota_expr, nt_nota, nt_serie);
+                    END IF;
+                    IF nt_ts IS NOT NULL THEN
+                        pairs := pairs || format(', ''data_emissao_nota'', CASE WHEN %s = btrim(nt.%I::text) THEN %s END',
+                            nota_expr, nt_nota, nt_ts);
+                    END IF;
+                END IF;
+                occ_extra := '';
+                IF v_cancel_ts IS NOT NULL THEN occ_extra := occ_extra || format(', sync_export._nao_futuro(%s)', v_cancel_ts); END IF;
+                IF nt_ts IS NOT NULL THEN occ_extra := occ_extra || format(', sync_export._nao_futuro(%s)', nt_ts); END IF;
+
                 sql := 'CREATE OR REPLACE VIEW sync_export.vendas AS SELECT '
                     || format('v.%I::text', v_ord) || ' AS entity_key, '
-                    || CASE WHEN v_cancel_ts IS NOT NULL
-                        THEN format('COALESCE(GREATEST(%s, sync_export._nao_futuro(%s)), %s)', v_ts, v_cancel_ts, fixed)
+                    || CASE WHEN occ_extra <> ''
+                        THEN format('COALESCE(GREATEST(%s%s), %s)', v_ts, occ_extra, fixed)
                         ELSE format('COALESCE(%s, %s)', v_ts, fixed) END || ' AS occurred_at_utc, '
                     || 'jsonb_build_object(' || pairs || ')::text AS payload_json, '
                     || format('(''arpa-venda-'' || v.%I)::text', v_ord) || ' AS trace_id '
-                    || format('FROM public.%I v', v_t) || cli_join
+                    || format('FROM public.%I v', v_t) || cli_join || nt_join
                     || format(' WHERE v.%I IS NOT NULL', v_ord);
                 EXECUTE sql;
                 RAISE NOTICE 'sync_export.vendas criada (fallback dinamico, tabela %, data %, hora %, fechamento %).',
                     v_t, v_date, COALESCE(v_time, 'sem coluna de hora'),
                     CASE WHEN v_fdate IS NOT NULL THEN v_fdate || ' + ' || v_ftime ELSE 'nao usado' END;
+                RAISE NOTICE 'sync_export.vendas: nota fiscal via cabecalho %, tabela % (ordem %, numero %, serie %, emissao %).',
+                    COALESCE(v_nota, '-'), CASE WHEN nt_join <> '' THEN nt_t ELSE '-' END, COALESCE(nt_ord, '-'),
+                    COALESCE(nt_nota, '-'), COALESCE(nt_serie, '-'), COALESCE(nt_emis, '-');
             END IF;
         END IF;
       END IF;
@@ -867,23 +953,28 @@ BEGIN
                 t_cta      := sync_export._first_table(ARRAY['ctabancarias']);
                 -- especie da baixa (a de maior valor quando a baixa usou mais de uma)
                 IF r_forma IS NULL AND t_esp_parc IS NOT NULL THEN
-                    esp_expr := format('(SELECT ep.especie FROM public.%I ep WHERE CAST(ep.parcela AS TEXT) = CAST(r.%I AS TEXT) ORDER BY ep.valor DESC NULLS LAST, ep.codigo LIMIT 1)', t_esp_parc, r_code);
+                    esp_expr := format('(SELECT ep.especie FROM public.%I ep WHERE %s ORDER BY ep.valor DESC NULLS LAST, ep.codigo LIMIT 1)', t_esp_parc,
+                        sync_export._igual('ep', t_esp_parc, 'parcela', 'r', r_t, r_code));
                     pairs := pairs || format(', ''especie_pagamento'', %s::text', esp_expr);
                     IF t_esp IS NOT NULL THEN
                         pairs := pairs || format(', ''especie_descricao'', (SELECT es.descricao::text FROM public.%I es WHERE es.codigo = %s)', t_esp, esp_expr);
                     END IF;
                 END IF;
                 -- conta da baixa: lancamento bancario da parcela; sem ele, baixa no caixa do Arpa
-                conta_expr := NULL; conta_nome_expr := NULL;
+                -- (lctbancarios e caixa nao tem indice por parcela: juncao, uma leitura so)
+                conta_expr := NULL; conta_nome_expr := NULL; conta_join := '';
                 IF t_lct IS NOT NULL THEN
-                    conta_expr := format('(SELECT l.ctabancaria::text FROM public.%I l WHERE CAST(l.parcela AS TEXT) = CAST(r.%I AS TEXT) ORDER BY l.codigo DESC LIMIT 1)', t_lct, r_code);
+                    conta_join := format(' LEFT JOIN (SELECT DISTINCT ON (CAST(l.parcela AS TEXT)) CAST(l.parcela AS TEXT) AS _chave, l.ctabancaria FROM public.%I l'
+                        || ' WHERE l.parcela IS NOT NULL ORDER BY CAST(l.parcela AS TEXT), l.codigo DESC) lb ON lb._chave = CAST(r.%I AS TEXT)', t_lct, r_code);
+                    conta_expr := 'lb.ctabancaria::text';
                     IF t_cta IS NOT NULL THEN
                         conta_nome_expr := format('(SELECT ct.nome::text FROM public.%I ct WHERE ct.conta::text = %s)', t_cta, conta_expr);
                     END IF;
                 END IF;
                 IF t_cxa IS NOT NULL AND sync_export._pick(t_cxa, ARRAY['parcela']) IS NOT NULL THEN
-                    conta_expr := format('COALESCE(%s, CASE WHEN EXISTS (SELECT 1 FROM public.%I cx WHERE CAST(cx.parcela AS TEXT) = CAST(r.%I AS TEXT)) THEN ''CAIXA'' END)',
-                        COALESCE(conta_expr, 'NULL'), t_cxa, r_code);
+                    conta_join := conta_join || format(' LEFT JOIN (SELECT DISTINCT CAST(cx.parcela AS TEXT) AS _chave FROM public.%I cx'
+                        || ' WHERE cx.parcela IS NOT NULL) cxp ON cxp._chave = CAST(r.%I AS TEXT)', t_cxa, r_code);
+                    conta_expr := format('COALESCE(%s, CASE WHEN cxp._chave IS NOT NULL THEN ''CAIXA'' END)', COALESCE(conta_expr, 'NULL'));
                     conta_nome_expr := format('COALESCE(%s, CASE WHEN %s = ''CAIXA'' THEN ''Caixa do Arpa'' END)',
                         COALESCE(conta_nome_expr, 'NULL'), conta_expr);
                 END IF;
@@ -903,8 +994,9 @@ BEGIN
                             'data_abertura','abertura','data_cadastro','data_criacao','dt_cadastro','created_at','criado_em',
                             'data_fechamento','fechamento','data_finalizacao','data_finalizado','encerrado_em']);
                         IF fv_ord IS NOT NULL AND fv_date IS NOT NULL THEN
-                            venda_dt_expr := format('(SELECT %s FROM public.%I fv WHERE CAST(fv.%I AS TEXT) = CAST(r.%I AS TEXT) LIMIT 1)',
-                                sync_export._occurred_expr('fv', fv_t, fv_date, 'Etc/GMT+3'), fv_t, fv_ord, r_ordem);
+                            venda_dt_expr := format('(SELECT %s FROM public.%I fv WHERE %s LIMIT 1)',
+                                sync_export._occurred_expr('fv', fv_t, fv_date, 'Etc/GMT+3'), fv_t,
+                                sync_export._igual('fv', fv_t, fv_ord, 'r', r_t, r_ordem));
                         END IF;
                     END IF;
                 END IF;
@@ -944,7 +1036,7 @@ BEGIN
                     || occ_expr || ' AS occurred_at_utc, '
                     || 'jsonb_build_object(' || pairs || ')::text AS payload_json, '
                     || format('(''arpa-financeiro-'' || r.%I)::text', r_code) || ' AS trace_id '
-                    || format('FROM public.%I r', r_t) || cos_join || cli_join || q_join || pc_join || dp_join
+                    || format('FROM public.%I r', r_t) || cos_join || cli_join || q_join || pc_join || dp_join || conta_join
                     || format(' WHERE r.%I IS NOT NULL', r_code);
                 receber_ok := true;
             END IF;
@@ -1044,15 +1136,19 @@ BEGIN
                 t_lct     := sync_export._first_table(ARRAY['lctbancarios']);
                 t_cta     := sync_export._first_table(ARRAY['ctabancarias']);
                 IF t_esp_pag IS NOT NULL THEN
-                    esp_expr := format('(SELECT ae.especie FROM public.%I ae WHERE CAST(ae.parcela AS TEXT) = CAST(p.%I AS TEXT) ORDER BY ae.valor DESC NULLS LAST, ae.codigo LIMIT 1)', t_esp_pag, p_code2);
+                    esp_expr := format('(SELECT ae.especie FROM public.%I ae WHERE %s ORDER BY ae.valor DESC NULLS LAST, ae.codigo LIMIT 1)', t_esp_pag,
+                        sync_export._igual('ae', t_esp_pag, 'parcela', 'p', p_t2, p_code2));
                     pairs := pairs || format(', ''especie_pagamento'', %s::text', esp_expr);
                     IF t_esp IS NOT NULL THEN
                         pairs := pairs || format(', ''especie_descricao'', (SELECT es.descricao::text FROM public.%I es WHERE es.codigo = %s)', t_esp, esp_expr);
                     END IF;
                 END IF;
                 -- conta da baixa a pagar: lancamento bancario origem=4 (item_origem = titulo)
+                conta_join := '';
                 IF t_lct IS NOT NULL AND sync_export._pick(t_lct, ARRAY['item_origem']) IS NOT NULL THEN
-                    conta_expr := format('(SELECT l.ctabancaria::text FROM public.%I l WHERE l.origem = 4 AND CAST(l.item_origem AS TEXT) = CAST(p.%I AS TEXT) ORDER BY l.codigo DESC LIMIT 1)', t_lct, p_code2);
+                    conta_join := format(' LEFT JOIN (SELECT DISTINCT ON (CAST(l.item_origem AS TEXT)) CAST(l.item_origem AS TEXT) AS _chave, l.ctabancaria FROM public.%I l'
+                        || ' WHERE l.origem = 4 AND l.item_origem IS NOT NULL ORDER BY CAST(l.item_origem AS TEXT), l.codigo DESC) lb ON lb._chave = CAST(p.%I AS TEXT)', t_lct, p_code2);
+                    conta_expr := 'lb.ctabancaria::text';
                     pairs := pairs || format(', ''conta_bancaria'', %s', conta_expr);
                     IF t_cta IS NOT NULL THEN
                         pairs := pairs || format(', ''conta_bancaria_nome'', (SELECT ct.nome::text FROM public.%I ct WHERE ct.conta::text = %s)', t_cta, conta_expr);
@@ -1117,7 +1213,7 @@ BEGIN
                     || occ_expr || ' AS occurred_at_utc, '
                     || 'jsonb_build_object(' || pairs || ')::text AS payload_json, '
                     || format('(''arpa-financeiro-pag-'' || p.%I)::text', p_code2) || ' AS trace_id '
-                    || format('FROM public.%I p', p_t2) || cli_join || q_join || pc_join
+                    || format('FROM public.%I p', p_t2) || cli_join || q_join || pc_join || conta_join
                     || format(' WHERE p.%I IS NOT NULL', p_code2);
                 pagar_ok := true;
             END IF;
@@ -1938,8 +2034,11 @@ $ordens_servico$;
 -- ela. O agente agenda esse reenvio sozinho depois de recriar as views.
 -- ararasuite:sync_export_reenvio=2026.11.28.1:venda,compra,financeiro
 -- ararasuite:sync_export_reenvio=2026.12.03.1:venda,financeiro
+-- ararasuite:sync_export_reenvio=2026.12.28.3:venda
+--
+-- 2026.12.28.3: vendas levam numero_nota, serie_nota e data_emissao_nota (contrato 2.27.0).
 --
 -- 2026.12.03.1: vendas canceladas deixam de ser excluidas (vao com data_cancelamento);
 -- financeiro marca CANCELADO por parcelas_canceladas/apagar_canceladas e traz
 -- parcela_numero, duplicata e boleto de parcelas_duplicata (contrato Sync 2.25.0).
-COMMENT ON SCHEMA sync_export IS 'ararasuite:sync_export_versao=2026.12.03.1';
+COMMENT ON SCHEMA sync_export IS 'ararasuite:sync_export_versao=2026.12.28.3';

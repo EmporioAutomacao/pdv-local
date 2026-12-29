@@ -34,7 +34,8 @@ public sealed class ArpaViewsAutoUpdateTests
     [Fact]
     public void Script_embutido_marca_o_reenvio_da_versao_atual()
     {
-        Assert.Equal(["financeiro", "venda"], ArpaDdlRunner.TiposParaReenviar("2026.11.28.1"));
+        Assert.Equal(["compra", "financeiro", "venda"], ArpaDdlRunner.TiposParaReenviar("2026.11.25.1"));
+        Assert.Equal(["venda"], ArpaDdlRunner.TiposParaReenviar("2026.12.03.1"));
     }
 
     [Fact]

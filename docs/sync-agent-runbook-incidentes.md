@@ -1019,6 +1019,45 @@ Agente com mais de uma conexao Arpa: desde o 1.6.63 o evento financeiro leva `lo
 agente antigo nessa situacao tem os eventos financeiros **rejeitados** pelo ERP 1.10.0, com o
 motivo "conexao Arpa nao identificada". Atualize o agente e use o **Sincronizar tudo**.
 
+## Incidente: venda do Mercado Livre e do Arpa contadas em dobro no ERP
+
+A venda do Mercado Livre entra no ERP pela API e, faturada no Arpa, entra de novo pelo agente. O
+ERP liga as duas pela **nota**. Views anteriores a `2026.12.28.3` nao mandavam a nota da venda, e
+sem ela o ERP so sugere o par. Requer o ERP com `vendas/espelho_marketplace.py` (publicar antes).
+
+1. Rodar **Preparar views**.
+2. Conferir no banco Arpa (somente leitura) e comparar com a nota na tela do Arpa:
+   ```sql
+   SELECT count(*) AS vendas, count(payload_json::jsonb->>'numero_nota') AS com_nota,
+          count(*) FILTER (WHERE payload_json::jsonb ? 'numero_nota') AS com_a_chave
+   FROM sync_export.vendas;
+   SELECT entity_key, payload_json::jsonb->>'numero_nota' AS nota, payload_json::jsonb->>'serie_nota' AS serie
+   FROM sync_export.vendas WHERE payload_json::jsonb->>'numero_nota' IS NOT NULL
+   ORDER BY occurred_at_utc DESC LIMIT 20;
+   ```
+   `com_a_chave = 0`: a view nao achou de onde ler a nota. Levantar o nome real com
+   `export_arpa_schema_diagnostics` e incluir nos candidatos do script. O script tambem emite o
+   aviso `sync_export.vendas: nota fiscal via cabecalho X, tabela Y (...)`, mas a tela do agente
+   nao mostra avisos: ele so aparece rodando o script num cliente SQL.
+3. O reenvio de `venda` e agendado sozinho ao recriar as views. O historico ligado fica a cargo do
+   usuario, em Configuracoes > Ferramentas > Vendas duplicadas Mercado Livre x Arpa. Ver
+   `erp/docs/modulos/vendas/espelho-mercadolivre-arpa.md`.
+
+## Incidente: financeiro do Arpa falha com "Timeout during reading attempt"
+
+Sintoma: no log do ciclo, `Financeiro: falhou - Timeout during reading attempt`, em todo ciclo, numa
+base grande e na primeira carga (ou num "Sincronizar tudo"). Caso real: Brasilia, 2026-12-29.
+
+Causa: as views comparavam codigos por texto (`CAST(... AS TEXT)`) em subconsultas por linha, o que
+impede o uso de indice. Cada parcela varria `especie_parcela`, `lctbancarios` e `caixa` inteiras, e cada
+venda varria `itens_ordem_servico`; o agente desiste em 30 s.
+
+Corrigido nas views `2026.12.28.3`: `sync_export._igual` compara inteiros direto, e `lctbancarios` e
+`caixa` (sem indice por parcela) entram por juncao. Em Brasilia, vendas foram de mais de 60 s para 6 s e
+o financeiro (25.954 titulos) passou a ler em 4 s. Conteudo conferido em Anapolis: identico, fora a
+ordem dos itens da venda, que agora e fixa (por `codigo`). Em view nova, nunca comparar por `CAST` dentro
+de subconsulta por linha.
+
 ## Evidencias obrigatorias
 
 Coletar antes de qualquer correcao destrutiva:

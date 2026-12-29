@@ -100,7 +100,8 @@ WHERE p.codigo IS NOT NULL;
 --   data_abertura (timestamptz opcional, contrato 2.22.0 -> Venda.data_abertura), status, vendedor_codigo, vendedor_nome,
 --   vendedor_documento (CPF/CNPJ: o ERP auto-vincula ao usuario com o mesmo documento),
 --   desconto_total, condicao_pagamento, especie_pagamento/forma_pagamento,
---   numero_nota, cliente_documento, cliente_nome, empresa_cnpj, empresa_nome,
+--   numero_nota, serie_nota e data_emissao_nota (contrato 2.27.0; chave ausente nao altera o ERP, null limpa),
+--   cliente_documento, cliente_nome, empresa_cnpj, empresa_nome,
 --   loja_codigo (o agente injeta o loja_codigo da conexao se ausente),
 --   itens: [ { codigo_produto_arpa, quantidade, valor_unitario, desconto } ].
 --   condicao_pagamento e especie_pagamento: codigo (ou nome) como esta no Arpa; o ERP
